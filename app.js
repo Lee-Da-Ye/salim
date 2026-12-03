@@ -186,6 +186,7 @@
     S = (await kvGet('state')) || freshState();
     L = (await kvGet('local')) || { deviceId: uid(), clientId: '', lastSync: 0 };
     UI.freshDevice = !(await kvGet('state'));
+    try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
     // 새 기본 카테고리가 추가된 경우 보충
     if (!S.recurring) S.recurring = defaultRecurring(todayStr().slice(0, 7));
     if (!S.assets) S.assets = defaultAssets();
@@ -962,7 +963,7 @@
       <div class="card set">
         <div class="small muted">${fbConf() ? (Sync.user ? `<b style="color:var(--fg)">${esc(Sync.user.email)}</b>로 로그인됨 · 입력하면 다른 기기에 바로 반영돼요` : '구글로 한 번 로그인하면 계속 유지되고, 기기끼리 실시간으로 맞춰져요.') : 'config.js에 Firebase 설정을 넣으면 동기화가 켜져요. (README 참고)'}</div>
         ${fbConf() ? `<div class="btns">${Sync.user ? '<button class="btn" id="syncNow">지금 동기화</button><button class="btn ghost" id="syncOff">로그아웃</button>' : '<button class="btn" id="syncNow">구글로 로그인</button>'}</div>` : ''}
-        <div class="small muted" id="syncInfo">${L.lastSync ? '마지막 동기화: ' + new Date(L.lastSync).toLocaleString('ko-KR') : '아직 동기화한 적 없음'}${Sync.lastError ? ' · 오류: ' + esc(Sync.lastError) : ''}</div>
+        <div class="small muted" id="syncInfo">${L.lastSync ? '마지막 동기화: ' + new Date(L.lastSync).toLocaleString('ko-KR') : '아직 동기화한 적 없음'}${Sync.cloud ? ' · 클라우드 내역 ' + (Sync.cloud.tx || 0) + '건 / 이 기기 ' + liveTx().length + '건' : ''}${Sync.lastError ? ' · 오류: ' + esc(Sync.lastError) : ''}</div>
       </div>
 
 
@@ -1016,7 +1017,7 @@
         <button class="btn danger" id="wipe">이 기기의 데이터 모두 지우기</button>
       </div>
       <p class="small muted" id="persistInfo" style="text-align:center"></p>
-      <p class="small muted" style="text-align:center">Moneta v23 · 이 기기 ID ${esc(L.deviceId.slice(-6))}</p>
+      <p class="small muted" style="text-align:center">Moneta v25 · 이 기기 ID ${esc(L.deviceId.slice(-6))}</p>
 `], 'spage');
     try { if (navigator.storage && navigator.storage.persisted) navigator.storage.persisted().then(ok => { const pi = $('#persistInfo'); if (pi) pi.textContent = ok ? '이 기기 저장소: 보존 모드 (브라우저가 임의로 지우지 않음)' : '이 기기 저장소: 일반 모드 — 저장 공간이 부족하면 브라우저가 지울 수 있어요. 동기화를 꼭 켜두세요.'; }); } catch (e) {}
     bindPagerG(el, 'spager', 'spage');
@@ -1048,7 +1049,7 @@
     $('#mAdd', el).onclick = () => { const n = $('#mNew').value.trim(); if (!n) return; S.methods.push({ id: 'm_' + uid(), name: n, kind: $('#mKind').value, order: S.methods.length, updatedAt: now() }); persist(); renderSettings(); };
     $('#exp', el).onclick = () => {
       const blob = new Blob([JSON.stringify(S, null, 1)], { type: 'application/json' });
-      const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'moneta-backup-' + todayStr() + '.json'; document.body.appendChild(a); a.click(); a.remove();
+      const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'moneta-backup-' + todayStr() + '.json'; document.body.appendChild(a); a.click(); a.remove(); L.lastBackup = Date.now(); saveLocal(); updateNag();
     };
     $('#impJson', el).onchange = async e => {
       const f = e.target.files[0]; if (!f) return;
@@ -1191,10 +1192,11 @@
     start() {
       this.stop(); this.loaded = {}; this.status('불러오는 중…');
       const P = this.pushed();
-      const done = n => { this.loaded[n] = true; if (COLS.concat('settings').every(k => this.loaded[k])) { generateRecurring(); this.push(); } };
+      const done = n => { this.loaded[n] = true; if (COLS.concat('settings').every(k => this.loaded[k])) { generateRecurring(); if (!(this.cloud && this.cloud.tx) && liveTx().length && !UI.cloudWarned) { UI.cloudWarned = true; toast('클라우드에 저장된 내역이 아직 없어요. 데이터가 있는 기기에서 먼저 로그인해 동기화하세요', 6000); } this.push(); } };
       const onErr = e => { console.error(e); this.lastError = e.message; this.status('동기화 오류', 'err'); };
       COLS.forEach(n => {
         this.unsubs.push(this.col(n).onSnapshot(snap => {
+          this.cloud = this.cloud || {}; this.cloud[n] = snap.size;
           let changed = false; S[n] = S[n] || [];
           snap.docChanges().forEach(ch => {
             if (ch.type === 'removed') return;
@@ -1267,8 +1269,16 @@
     $('.month').style.visibility = tab === 'home' || tab === 'list' || tab === 'assets' ? 'visible' : 'hidden';
     render(); window.scrollTo(0, 0);
   }
+  // 동기화가 안 돼 있고 백업한 지 오래됐으면 상단에 알림 (기기 저장소가 지워져도 복구할 수 있게)
+  function updateNag() {
+    let n = $('#nag'); if (!n) { n = document.createElement('div'); n.id = 'nag'; n.className = 'banner'; n.style.cssText = 'margin:8px 16px 0;text-align:left;cursor:pointer'; const m = $('main'); m.parentNode.insertBefore(n, m); }
+    const old = Date.now() - (L.lastBackup || 0) > 7 * 864e5;
+    const need = liveTx().length > 10 && old && (!Sync.user || !L.lastSync);
+    n.hidden = !need;
+    if (need) { n.innerHTML = Sync.user ? '아직 한 번도 동기화되지 않았어요. 눌러서 확인하기' : '동기화가 꺼져 있고 백업한 지 오래됐어요. <b>눌러서 백업 파일 받기</b>'; n.onclick = () => { UI.tab = 'settings'; UI.spage = 4; document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === 'settings')); document.querySelectorAll('.view').forEach(v => v.hidden = v.id !== 'view-settings'); render(); }; }
+  }
   function render(soft) {
-    updateMonth();
+    updateMonth(); updateNag();
     if (UI.tab === 'home') renderHome();
     else if (UI.tab === 'list') renderList();
     else if (UI.tab === 'import') renderImport();
