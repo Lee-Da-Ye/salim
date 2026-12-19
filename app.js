@@ -26,9 +26,9 @@
     ['fx_trans', '교통', 'fixed', 100000, ['대중교통', '택시']],
     ['fx_dona', '기부', 'fixed', 80000, []],
     ['fx_gye', '모임계', 'fixed', 20000, []],
-    ['fx_union', '노조비', 'fixed', 60000, []],
+    ['fx_union', '노조비', 'fixed', 41000, []],
     ['rs_gym', '운동', 'reserve', 420000, ['PT', '기타운동']],
-    ['rs_irr', '비정기', 'reserve', 360000, ['의료', '선물·경조사', '공연·문화', '가전·IT', '여행', '기타']],
+    ['rs_irr', '비정기', 'reserve', 360000, ['의료', '선물·경조사', '공연·문화', '가전·IT', '여행', '미로', '기타']],
     ['sv_youth', '청년도약', 'saving', 700000, []],
     ['sv_house', '주택청약', 'saving', 20000, []],
     ['sv_pension', '연금저축', 'saving', 250000, []],
@@ -92,7 +92,7 @@
   const DEFAULT_RECURRING = [
     ['급여', 'in_salary', '', 4150000, 20, 'm_hana', 'fixed'],
     ['구내식당·카페', 'lv_food', '구내식당', 80000, 20, 'm_payroll', 'fixed'],
-    ['노조비', 'fx_union', '', 60000, 20, 'm_payroll', 'fixed'],
+    ['노조비', 'fx_union', '', 41000, 20, 'm_payroll', 'fixed'],
     ['나비야사랑해', 'fx_dona', '', 30000, 1, 'm_hana', 'fixed'],
     ['모임계', 'fx_gye', '', 20000, 1, 'm_hana', 'fixed'],
     ['전세대출 이자', 'fx_loan', '', 220000, 12, 'm_hana', 'fixed'],
@@ -202,6 +202,7 @@
     defaultRecurring(todayStr().slice(0, 7)).forEach(r => { if (!hr.has(r.id)) S.recurring.push(r); });
     migratePayroll(S);
     migrateV17(S);
+    migrateV26(S);
   }
   let saveTimer = null;
   function persist(changed = true) {
@@ -221,7 +222,7 @@
     const sd = Math.min(Math.max(parseInt(S.settings.startDay, 10) || 1, 1), 28);
     const start = new Date(y, m - 1, sd);
     const end = new Date(y, m, sd - 1);
-    return { start: ymd(start), end: ymd(end), days: Math.round((end - start) / 864e5) + 1, startD: start };
+    return { ym, start: ymd(start), end: ymd(end), days: Math.round((end - start) / 864e5) + 1, startD: start };
   }
   function curYm() {
     const d = new Date(); const sd = parseInt(S.settings.startDay, 10) || 1;
@@ -229,7 +230,8 @@
     return d.getFullYear() + '-' + pad(d.getMonth() + 1);
   }
   function shiftYm(ym, k) { const [y, m] = ym.split('-').map(Number); const d = new Date(y, m - 1 + k, 1); return d.getFullYear() + '-' + pad(d.getMonth() + 1); }
-  const inPeriod = (t, p) => t.date >= p.start && t.date <= p.end;
+  // 반영 기간(bm)이 지정된 내역은 날짜와 상관없이 그 달 예산에 잡힘
+  const inPeriod = (t, p) => t.bm ? t.bm === p.ym : t.date >= p.start && t.date <= p.end;
 
   // ---------- 분류 ----------
   function classify(text, dir) {
@@ -453,6 +455,62 @@
     return 'ok';
   }
 
+  // ---------- 급여 공제 (구내식당·노조비) ----------
+  // 급여 기록 = 하나 입금액 + 구내식당 + 노조비 (공제 항목은 '급여 공제' 결제수단 지출로 따로 기록돼 생활비·고정지출에 잡힘)
+  function payRecs() {
+    const live = (S.recurring || []).filter(r => !r.deleted);
+    return { sal: live.find(r => r.cat === 'in_salary'), can: live.find(r => r.cat === 'lv_food' && r.method === 'm_payroll'), uni: live.find(r => r.cat === 'fx_union' && r.method === 'm_payroll') };
+  }
+  function payInfo(ym) {
+    const R = payRecs(); if (!R.sal || !R.can || !R.uni) return null;
+    const p = period(ym), T = {}, D = {};
+    ['sal', 'can', 'uni'].forEach(k => {
+      T[k] = liveTx().find(t => t.recurId === R[k].id && inPeriod(t, p));
+      const d1 = monthDate(ym, R[k].day); D[k] = d1 >= p.start && d1 <= p.end ? d1 : monthDate(shiftYm(ym, 1), R[k].day);   // 이 기간의 급여일
+    });
+    // 급여일이 지났는데 기록이 없으면(지웠으면) 0원, 아직 안 지났으면 반복 기록의 예정 금액
+    const amt = k => T[k] ? T[k].amount : D[k] <= todayStr() ? 0 : R[k].amount;
+    const sal = amt('sal'), can = amt('can'), uni = amt('uni');
+    return { R, T, D, sal, can, uni, net: sal - can - uni, live: !!(T.sal || T.can || T.uni) };
+  }
+  // v = { net, can, uni } 중 고친 것만. 입금액(net)은 그대로 두고 급여 기록을 맞춤. 최신 기간이면 다음 달 기본값도 같이 갱신
+  function setPay(ym, v) {
+    const I = payInfo(ym); if (!I) return;
+    const can = v.can != null ? v.can : I.can, uni = v.uni != null ? v.uni : I.uni, net = v.net != null ? v.net : I.net;
+    const vals = { can, uni, sal: net + can + uni }, t = now(), latest = ym >= curYm();
+    Object.keys(vals).forEach(k => {
+      const r = I.R[k]; let x = I.T[k];
+      if (latest) { r.amount = vals[k]; r.updatedAt = Math.max(t, (r.updatedAt || 0) + 1); }
+      if (!x && I.D[k] <= todayStr() && vals[k]) {   // 급여일이 지났는데 기록이 없으면(지운 경우) 되살리거나 새로 만듦
+        const id = 'r_' + r.id + '_' + I.D[k].slice(0, 7); x = S.tx.find(y => y.id === id);
+        if (x) x.deleted = false;
+        else { const ts = new Date(I.D[k]).getTime(); x = { id, recurId: r.id, recurYm: I.D[k].slice(0, 7), source: 'recurring', pending: false, createdAt: ts, updatedAt: ts, date: I.D[k], time: '', merchant: r.name, memo: '', amount: vals[k], cat: r.cat, sub: r.sub || '', method: r.method }; S.tx.push(x); }
+      }
+      if (x) { x.amount = vals[k]; x.pending = false; x.updatedAt = Math.max(t, (x.updatedAt || 0) + 1); }
+    });
+    persist();
+  }
+  // 설정 > 기본 첫 줄. 급여가 곧 들어오는 시기(기간 끝 5일 전부터)에는 다음 기간을 먼저 보여줌
+  function payYm() {
+    if (UI.payYm) return UI.payYm;
+    const c = curYm(), p = period(c);
+    return (new Date(p.end) - new Date(todayStr())) / 864e5 <= 5 ? shiftYm(c, 1) : c;
+  }
+  function payCard() {
+    const ym = payYm(), I = payInfo(ym); if (!I) return '';
+    const p = period(ym), lBase = catsOf(['living']).reduce((s, c) => s + (c.budget || 0), 0);
+    const f = (k, v, n) => `<label>${n}<input class="num" inputmode="numeric" data-pay="${k}" value="${won(v)}" aria-label="${n}"></label>`;
+    return `<h2>급여 공제</h2><div class="card set pay">
+      <div class="pay-h"><span class="pay-m"><button data-paym="-1" aria-label="이전 급여">‹</button><b>${p.start.slice(5).replace('-', '.')} ~ ${p.end.slice(5).replace('-', '.')} 기간</b><button data-paym="1" aria-label="다음 급여">›</button></span><span class="muted small">${I.live ? '고치면 바로 반영' : '급여일에 자동 반영'}</span></div>
+      <div class="pay-g">${f('net', I.net, '하나 입금액')}${f('can', I.can, '구내식당·카페')}${f('uni', I.uni, '노조비')}</div>
+      <div class="pay-t"><span class="pay-l">머니통장 이체<small class="muted">생활비 ${man(lBase)} − 구내식당 ${man(I.can)}</small></span><b class="num">${won(Math.max(lBase - I.can, 0))}원</b></div>
+    </div>`;
+  }
+  function bindPay(el) {
+    $$('[data-pay]', el).forEach(inp => inp.onchange = () => { const v = Number(inp.value.replace(/[^\d]/g, '')) || 0; setPay(payYm(), { [inp.dataset.pay]: v }); renderSettings(); toast('급여 공제를 반영했어요'); });
+    $$('[data-paym]', el).forEach(b => b.onclick = () => { UI.payYm = shiftYm(payYm(), +b.dataset.paym); renderSettings(); });
+  }
+
   // ---------- 렌더: 홈 ----------
   function renderHome() {
     const el = $('#view-home');
@@ -510,7 +568,7 @@
           </div>
           <div class="mini">${living.map(c => { const v = st.byCat[c.id] || 0, ss = stateOf(v, c.budget, pace); return `<div class="mi"><div class="mi-h"><span>${esc(c.name)}</span><span class="num">${man(v)} / ${man(c.budget)}</span></div><div class="meter ${ss}"><i style="width:${Math.min(v / (c.budget || 1), 1) * 100}%;${ss === 'ok' ? 'background:var(--g-living)' : ''}"></i><b style="left:${Math.min(pace, 1) * 100}%"></b></div></div>`; }).join('')}</div>
           ${wf.inc || wf.extra ? `<div class="small muted" style="margin-bottom:4px">${wf.inc ? '기타 입금 +' + won(wf.inc) : ''}${wf.inc && wf.extra ? ' · ' : ''}${wf.extra ? '구독 등 머니통장 결제 −' + won(wf.extra) : ''}</div>` : ''}
-          <div class="small muted">${p.start.slice(5).replace('-', '.')} ~ ${p.end.slice(5).replace('-', '.')} · ${elapsed}/${p.days}일 · 세로선은 오늘까지 적정 사용 위치</div>
+          <div class="small muted">${p.start.slice(5).replace('-', '.')} ~ ${p.end.slice(5).replace('-', '.')} · ${elapsed}/${p.days}일</div>
         </div>
       </div>
       ${pager(st, pace)}
@@ -518,6 +576,7 @@
     `;
     const cs = $('#clearSample', el); if (cs) cs.onclick = clearSample;
     bindPager(el);
+    const cd = $('.cmpd', el); if (cd) cd.addEventListener('toggle', () => { UI.cmpOpen = cd.open; });
   }
 
   // ----- 대시보드 부품 -----
@@ -577,12 +636,12 @@
     const base = catsOf(['living']).reduce((s, c) => s + (c.budget || 0), 0) || 1;
     const pills = months.map(m => { const v = g(stats(m), 'living'), r = v / base, cls = !v ? 'none' : r > 1 ? 'bad' : r > 0.9 ? 'warn' : 'ok';
       return `<div class="mp ${cls} ${m === UI.ym ? 'cur' : ''}"><span>${Number(m.slice(5))}월</span><b class="num">${v ? Math.round(r * 100) + '%' : '-'}</b><small class="num">${v ? man(v) : ''}</small></div>`; }).join('');
-    return `<div class="card">
-      <div class="card-h"><b>지난달과 비교</b><span class="muted small">${Number(shiftYm(UI.ym, -1).slice(5))}월 대비</span></div>
-      <div class="ctiles">${tiles}</div>
-      <div class="card-h" style="margin:14px 0 8px"><b style="font-size:14px">최근 6개월 생활비</b><span class="muted small">예산 대비 사용률</span></div>
-      <div class="mpills">${pills}</div>
-    </div>`;
+    return `<details class="card cmpd" ${UI.cmpOpen ? 'open' : ''}>
+      <summary><b>지난달과 비교 · 6개월 추이</b><span class="muted small">${Number(shiftYm(UI.ym, -1).slice(5))}월 대비</span></summary>
+      <div class="in2"><div class="ctiles">${tiles}</div>
+      <div class="card-h" style="margin:10px 0 6px"><b style="font-size:13px">최근 6개월 생활비</b><span class="muted small">예산 대비 사용률</span></div>
+      <div class="mpills">${pills}</div></div>
+    </details>`;
   }
   // ----- 자산 탭 -----
   function assetChange(a) {   // 이번 기간 변화
@@ -792,8 +851,8 @@
     const sign = g === 'income' ? '+' : g && !GROUPS[g].spend ? '' : '-';
     const cls = g === 'income' ? 'in' : g && !GROUPS[g].spend ? 'ex' : '';
     return `<button class="tx ${c ? '' : 'unc'}" data-id="${t.id}">
-      <span class="ic" style="background:${color}">${esc((c ? c.name : '?').slice(0, 2))}</span>
-      <span class="mid"><span class="t1" style="display:block">${esc(t.merchant || (c ? c.name : '미분류'))}${t.sample ? '<span class="sample-tag">예시</span>' : ''}${t.pending ? '<span class="sample-tag">예정</span>' : t.source === 'recurring' ? '<span class="sample-tag" style="color:var(--muted)">반복</span>' : ''}</span>
+      <span class="ic" style="--c:${color}">${esc((c ? c.name : '?').slice(0, 2))}</span>
+      <span class="mid"><span class="t1" style="display:block">${esc(t.merchant || (c ? c.name : '미분류'))}${t.sample ? '<span class="sample-tag">예시</span>' : ''}${t.bm && t.bm !== ymFor(t.date) ? `<span class="bm-tag">${Number(t.bm.slice(5))}월분</span>` : ''}${t.pending ? '<span class="sample-tag">예정</span>' : t.source === 'recurring' ? '<span class="sample-tag" style="color:var(--muted)">반복</span>' : ''}</span>
       <span class="t2" style="display:block">${c ? esc(c.name + (t.sub ? ' · ' + t.sub : '')) : '미분류 — 눌러서 분류'}${m ? ' · ' + esc(m.name) : ''}${t.time ? ' · ' + t.time : ''}</span></span>
       <span class="amt ${cls}">${sign}${won(Math.abs(t.amount))}${t.amount < 0 ? ' 취소' : ''}</span>
     </button>`;
@@ -825,6 +884,11 @@
     });
     return Object.values(m).sort((a, b) => b.n - a.n).slice(0, 8).map(x => x.t);
   }
+  // 반영 기간: 날짜 기준(기본) / 이전 기간 / 다음 기간 — 실제 쓴 날짜는 그대로 두고 예산에 잡히는 달만 바꿈
+  function bmOptions() {
+    const nat = ymFor(ED.date || todayStr()), cur = ED.bm || nat;
+    return [[shiftYm(nat, -1), '이전'], [nat, '기본'], [shiftYm(nat, 1), '다음']].map(([ym, tag]) => `<option value="${ym}" ${ym === cur ? 'selected' : ''}>${Number(ym.slice(5))}월분 · ${tag}</option>`).join('');
+  }
   function renderEditor() {
     const sh = $('#sheet');
     const prevBody = $('.sheet-b', sh); const keepScroll = prevBody ? prevBody.scrollTop : 0;
@@ -843,7 +907,8 @@
         <div class="keypad">${['1', '2', '3', '4', '5', '6', '7', '8', '9', '00', '0', '⌫'].map(k => `<button data-k="${k}" aria-label="${k === '⌫' ? '지우기' : k}">${k}</button>`).join('')}</div>
         <div><span class="lab">카테고리</span><div class="catgrid">${cs.map(x => `<button data-cat="${x.id}" class="${ED.cat === x.id ? 'on' : ''}"><span class="dot" style="background:${GROUPS[x.group].color}"></span><span>${esc(x.name)}</span></button>`).join('')}</div></div>
         ${c && c.subs && c.subs.length ? `<div><span class="lab">세부</span><div class="chips">${c.subs.map(s => `<button data-sub="${esc(s)}" class="${ED.sub === s ? 'on' : ''}">${esc(s)}</button>`).join('')}</div></div>` : ''}
-        <label class="field"><span class="lab">결제수단</span><select id="edMethod">${S.methods.filter(m => !m.deleted).sort((a, b) => a.order - b.order).map(m => `<option value="${m.id}" ${ED.method === m.id ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select></label>
+        <div class="row2"><label class="field"><span class="lab">결제수단</span><select id="edMethod">${S.methods.filter(m => !m.deleted).sort((a, b) => a.order - b.order).map(m => `<option value="${m.id}" ${ED.method === m.id ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select></label>
+          <label class="field"><span class="lab">예산 반영 월</span><select id="edBm">${bmOptions()}</select></label></div>
         <div class="row2"><label class="field"><span class="lab">날짜</span><input type="date" id="edDate" value="${ED.date}"></label>
           <label class="field"><span class="lab">사용처</span><input id="edMerchant" value="${esc(ED.merchant)}" placeholder="예: 스타벅스" autocomplete="off"></label></div>
         <label class="field"><span class="lab">메모</span><input id="edMemo" value="${esc(ED.memo || '')}" placeholder="선택"></label>
@@ -852,7 +917,8 @@
       <div class="sheet-f">${ED.isNew ? '' : '<button class="btn danger" id="edDel" style="flex:0 0 auto">삭제</button>'}${ED.pending ? '<button class="btn ghost" id="edConfirm">이 금액으로 확정</button>' : ''}<button class="btn" id="edSave">저장</button></div>
     </div>`;
     $('.sheet-b', sh).scrollTop = keepScroll;
-    const syncFields = () => { ED.date = $('#edDate').value; ED.merchant = $('#edMerchant').value; ED.memo = $('#edMemo').value; ED.method = $('#edMethod').value; };
+    const syncFields = () => { ED.date = $('#edDate').value; ED.merchant = $('#edMerchant').value; ED.memo = $('#edMemo').value; ED.method = $('#edMethod').value; const bm = $('#edBm'); if (bm) ED.bm = bm.value; };
+    $('#edDate').onchange = () => { syncFields(); ED.bm = ''; renderEditor(); };
     $('#edClose').onclick = closeEditor;
     $$('[data-type]', sh).forEach(b => b.onclick = () => { syncFields(); ED.type = b.dataset.type; if (typeOfCat(ED.cat) !== ED.type) { ED.cat = ''; ED.sub = ''; } renderEditor(); });
     $$('[data-tm]', sh).forEach(b => b.onclick = () => { const t = tm[+b.dataset.tm]; syncFields(); Object.assign(ED, { merchant: t.merchant, cat: t.cat, sub: t.sub || '', method: t.method }); renderEditor(); });
@@ -868,6 +934,7 @@
       if (!ED.cat) { toast('카테고리를 골라 주세요'); return; }
       const t = now();
       const rec = { date: ED.date || todayStr(), time: ED.time || '', merchant: ED.merchant.trim(), memo: (ED.memo || '').trim(), amount: ED.neg ? -amt : amt, cat: ED.cat, sub: ED.sub, method: ED.method, pending: false, updatedAt: t };
+      rec.bm = ED.bm && ED.bm !== ymFor(rec.date) ? ED.bm : '';
       if (ED.isNew) S.tx.push(Object.assign({ id: uid(), createdAt: t, source: 'manual' }, rec));
       else Object.assign(S.tx.find(x => x.id === ED.id), rec);
       const rc = $('#edRule');
@@ -959,7 +1026,8 @@
     const el = $('#view-settings');
     const groups = ['living', 'fixed', 'reserve', 'saving'];
     const total = S.cats.filter(c => !c.deleted && groups.includes(c.group)).reduce((s, c) => s + (Number(c.budget) || 0), 0);
-    el.innerHTML = pagerHtml('spager', ['기본', '예산', '반복', '분류', '결제·백업'], [`      <h2>동기화</h2>
+    el.innerHTML = pagerHtml('spager', ['기본', '예산', '반복', '분류', '결제·백업'], [`      ${payCard()}
+      <h2>동기화</h2>
       <div class="card set">
         <div class="small muted">${fbConf() ? (Sync.user ? `<b style="color:var(--fg)">${esc(Sync.user.email)}</b>로 로그인됨 · 입력하면 다른 기기에 바로 반영돼요` : '구글로 한 번 로그인하면 계속 유지되고, 기기끼리 실시간으로 맞춰져요.') : 'config.js에 Firebase 설정을 넣으면 동기화가 켜져요. (README 참고)'}</div>
         ${fbConf() ? `<div class="btns">${Sync.user ? '<button class="btn" id="syncNow">지금 동기화</button><button class="btn ghost" id="syncOff">로그아웃</button>' : '<button class="btn" id="syncNow">구글로 로그인</button>'}</div>` : ''}
@@ -972,6 +1040,7 @@
         <div class="set-row"><span>예산 시작일 <span class="muted small">(매월)</span></span><input inputmode="numeric" id="startDay" value="${S.settings.startDay}"></div>
         <div class="set-row"><span>내 이름 <span class="muted small">(본인 이체 구분)</span></span><input id="myName" value="${esc(S.settings.myName)}" style="font-family:var(--sans)"></div>
         <div class="set-row"><span>생활비 이월 <span class="muted small">(남은 돈·초과분을 다음 달로)</span></span><select id="carryOn" class="search" style="width:auto;padding:5px 8px"><option value="on" ${S.settings.carry !== false ? 'selected' : ''}>켜기</option><option value="off" ${S.settings.carry === false ? 'selected' : ''}>끄기</option></select></div>
+        <div class="set-row"><span>화면 테마 <span class="muted small">(이 기기만)</span></span><select id="skinSel" class="search" style="width:auto;padding:5px 8px">${[['auto', '자동 (페이퍼·나이트)'], ['paper', '페이퍼'], ['night', '나이트'], ['mint', '민트']].map(([k, n]) => `<option value="${k}" ${(() => { try { return (localStorage.getItem('moneta-skin') || 'auto') === k; } catch (e) { return k === 'auto'; } })() ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
         <details style="margin-top:6px"><summary class="small muted" style="cursor:pointer">고급 설정</summary>
         <div class="set-row"><span>적립 시작 월</span><input id="resStart" value="${esc(S.settings.reserveStart)}" placeholder="2026-11"></div>
         <div class="set-row"><span>이월 시작 월</span><input id="carryStart" value="${esc(S.settings.carryStart || S.settings.reserveStart || '')}" placeholder="2026-11"></div>
@@ -985,16 +1054,17 @@
 
 `, `      <h2>반복 기록 <span class="muted small" style="font-weight:400">매월 그 날짜가 되면 자동 기록</span></h2>
       <div class="card set">
-        <div class="small muted">정한 날짜에 정한 금액으로 자동 반영돼요. 기록은 따로 안 해도 되고, 금액이 다른 달만 내역에서 그 항목을 눌러 고치세요. '예정'으로 두면 "확인 필요"로 표시돼요.</div>
+        <div class="small muted">정한 날짜에 정한 금액으로 자동 반영돼요. 금액이 다른 달만 내역에서 눌러 고치세요. (급여·구내식당·노조비는 설정 > 기본의 '급여 공제'에서 고쳐요)</div>
         ${(S.recurring || []).filter(r => !r.deleted).sort((a, b) => a.day - b.day).map(r => `<div class="set-row" style="flex-wrap:wrap">
           <span style="flex:1 1 100px;min-width:0"><b style="font-weight:500">${esc(r.name)}</b><br><span class="small muted">매월 <input inputmode="numeric" data-rday="${r.id}" value="${r.day}" class="dayin" aria-label="${esc(r.name)} 날짜">일</span></span>
           <select data-rmode="${r.id}" class="search" style="width:auto;padding:5px 4px"><option value="fixed" ${r.mode === 'fixed' ? 'selected' : ''}>자동</option><option value="estimate" ${r.mode === 'estimate' ? 'selected' : ''}>예정</option><option value="off" ${!r.active ? 'selected' : ''}>중지</option></select>
           <input inputmode="numeric" data-ramt="${r.id}" value="${won(r.amount)}" aria-label="${esc(r.name)} 금액" style="width:96px">
           <button data-rcdel="${r.id}" style="background:none;border:0;color:var(--bad);font-size:13px;padding:0 2px">삭제</button></div>`).join('')}
+        <details><summary class="small muted" style="cursor:pointer;padding:4px 0">+ 반복 기록 추가</summary>
         <div class="row2"><input class="search" id="rcName" placeholder="이름 (예: 넷플릭스)"><select class="search" id="rcCat">${S.cats.filter(c => !c.deleted).sort((a, b) => a.order - b.order).map(c => `<option value="${c.id}">${GROUPS[c.group].name} · ${esc(c.name)}</option>`).join('')}</select></div>
         <div class="row2"><input class="search" id="rcAmt" inputmode="numeric" placeholder="금액"><input class="search" id="rcDay" inputmode="numeric" placeholder="매월 며칠 (1~31)"></div>
         <div class="row2"><select class="search" id="rcMode"><option value="fixed">확정 (금액 고정)</option><option value="estimate">예정 (매달 확인)</option></select><select class="search" id="rcMethod">${S.methods.filter(m => !m.deleted).map(m => `<option value="${m.id}">${esc(m.name)}</option>`).join('')}</select></div>
-        <button class="btn ghost" id="rcAdd">반복 기록 추가</button>
+        <button class="btn ghost block" id="rcAdd">반복 기록 추가</button></details>
       </div>
 
 `, `      <h2>자동 분류 규칙 <span class="muted small" style="font-weight:400">기본 규칙보다 먼저 적용</span></h2>
@@ -1017,10 +1087,10 @@
         <button class="btn danger" id="wipe">이 기기의 데이터 모두 지우기</button>
       </div>
       <p class="small muted" id="persistInfo" style="text-align:center"></p>
-      <p class="small muted" style="text-align:center">Moneta v25 · 이 기기 ID ${esc(L.deviceId.slice(-6))}</p>
+      <p class="small muted" style="text-align:center">Moneta v33 · 이 기기 ID ${esc(L.deviceId.slice(-6))}</p>
 `], 'spage');
     try { if (navigator.storage && navigator.storage.persisted) navigator.storage.persisted().then(ok => { const pi = $('#persistInfo'); if (pi) pi.textContent = ok ? '이 기기 저장소: 보존 모드 (브라우저가 임의로 지우지 않음)' : '이 기기 저장소: 일반 모드 — 저장 공간이 부족하면 브라우저가 지울 수 있어요. 동기화를 꼭 켜두세요.'; }); } catch (e) {}
-    bindPagerG(el, 'spager', 'spage');
+    bindPagerG(el, 'spager', 'spage'); bindPay(el);
     const numIn = (inp, fn) => { inp.onchange = () => { const v = Number(inp.value.replace(/[^\d-]/g, '')) || 0; fn(v); inp.value = won(v); persist(); }; };
     $$('[data-budget]', el).forEach(inp => numIn(inp, v => { const c = cat(inp.dataset.budget); c.budget = v; c.updatedAt = now(); renderSettings(); }));
     $$('[data-rmode]', el).forEach(sel => sel.onchange = () => { const r = S.recurring.find(x => x.id === sel.dataset.rmode); if (sel.value === 'off') r.active = false; else { r.active = true; r.mode = sel.value; } r.updatedAt = now(); persist(); generateRecurring(); });
@@ -1034,6 +1104,7 @@
       persist(); generateRecurring(); renderSettings(); toast('추가했어요');
     };
     $('#startDay', el).onchange = e => { S.settings.startDay = Math.min(Math.max(parseInt(e.target.value, 10) || 1, 1), 28); e.target.value = S.settings.startDay; S.settings.updatedAt = now(); UI.ym = curYm(); persist(); updateMonth(); };
+    $('#skinSel', el).onchange = e => { try { localStorage.setItem('moneta-skin', e.target.value); } catch (err) {} if (window.applySkin) window.applySkin(); };
     $('#myName', el).onchange = e => { S.settings.myName = e.target.value.trim(); S.settings.updatedAt = now(); persist(); };
     $('#carryOn', el).onchange = e => { S.settings.carry = e.target.value === 'on'; S.settings.updatedAt = now(); persist(); };
     $('#carryStart', el).onchange = e => { if (/^\d{4}-\d{2}$/.test(e.target.value)) { S.settings.carryStart = e.target.value; S.settings.updatedAt = now(); persist(); } else toast('2026-11 형식으로 입력해 주세요'); };
@@ -1135,6 +1206,14 @@
     });
     return n;
   }
+  // 1회 이전 (v26): 노조비 기본 41,000원 (이미 기록된 내역은 건드리지 않음 — 홈의 '급여 공제'에서 고치세요)
+  function migrateV26(x) {
+    const t = now(); let n = 0; const bump = r => { r.mig26 = 1; r.updatedAt = Math.max(t, (r.updatedAt || 0) + 1); n++; };
+    (x.cats || []).forEach(c => { if (c.id === 'fx_union' && !c.mig26 && Number(c.budget) === 60000) { c.budget = 41000; bump(c); } });
+    (x.cats || []).forEach(c => { if (c.id === 'rs_irr' && !c.mig32 && Array.isArray(c.subs) && !c.subs.includes('미로')) { const i = c.subs.indexOf('기타'); c.subs.splice(i < 0 ? c.subs.length : i, 0, '미로'); c.mig32 = 1; c.updatedAt = Math.max(t, (c.updatedAt || 0) + 1); n++; } });
+    (x.recurring || []).forEach(r => { if (r.cat === 'fx_union' && !r.mig26 && Number(r.amount) === 60000) { r.amount = 41000; bump(r); } });
+    return n;
+  }
   function merge(a, b) {
     normalizeDefaults(a); normalizeDefaults(b);
     return {
@@ -1206,7 +1285,7 @@
             else if ((r.updatedAt || 0) > (S[n][i].updatedAt || 0)) { S[n][i] = r; changed = true; }
             P[n][r.id] = Math.max(P[n][r.id] ?? -1, r.updatedAt || 0);
           });
-          if (changed) { if (migrateSavingSplit(S) + migrateFoodSubs(S) + migratePayroll(S) + migrateV17(S)) setTimeout(() => this.push(), 0); kvSet('state', S); render(true); }
+          if (changed) { if (migrateSavingSplit(S) + migrateFoodSubs(S) + migratePayroll(S) + migrateV17(S) + migrateV26(S)) setTimeout(() => this.push(), 0); kvSet('state', S); render(true); }
           done(n);
         }, onErr));
       });
