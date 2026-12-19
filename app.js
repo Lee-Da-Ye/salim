@@ -481,7 +481,7 @@
     Object.keys(vals).forEach(k => {
       const r = I.R[k]; let x = I.T[k];
       if (latest) { r.amount = vals[k]; r.updatedAt = Math.max(t, (r.updatedAt || 0) + 1); }
-      if (!x && I.D[k] <= todayStr() && vals[k]) {   // 급여일이 지났는데 기록이 없으면(지운 경우) 되살리거나 새로 만듦
+      if (!x && vals[k]) {   // 기록이 없으면(지웠거나 급여일 전이면) 되살리거나 급여일 날짜로 미리 만듦 → 예산 탭에 바로 반영
         const id = 'r_' + r.id + '_' + I.D[k].slice(0, 7); x = S.tx.find(y => y.id === id);
         if (x) x.deleted = false;
         else { const ts = new Date(I.D[k]).getTime(); x = { id, recurId: r.id, recurYm: I.D[k].slice(0, 7), source: 'recurring', pending: false, createdAt: ts, updatedAt: ts, date: I.D[k], time: '', merchant: r.name, memo: '', amount: vals[k], cat: r.cat, sub: r.sub || '', method: r.method }; S.tx.push(x); }
@@ -537,8 +537,10 @@
     const wf = walletFlow(st);
     const lBase = living.reduce((s, c) => s + (c.budget || 0), 0);
     const carry = livingCarry(UI.ym);
-    const lBudget = lBase + carry + wf.inc;
-    const lSpent = wf.spent;
+    // 급여에서 빠진 구내식당·카페는 '이체 금액'에서 미리 뺀 걸로 보여줌 (이체액 = 생활비 예산 − 구내식당 공제)
+    const ded = st.txs.filter(t => t.method === 'm_payroll' && living.some(c => c.id === t.cat)).reduce((s, t) => s + t.amount, 0);
+    const lBudget = lBase - ded + carry + wf.inc;
+    const lSpent = wf.spent - ded;
     const left = lBudget - lSpent;
     const fair = Math.round(lBudget * pace);
     const s = stateOf(lSpent, lBudget, pace);
@@ -568,6 +570,7 @@
           </div>
           <div class="mini">${living.map(c => { const v = st.byCat[c.id] || 0, ss = stateOf(v, c.budget, pace); return `<div class="mi"><div class="mi-h"><span>${esc(c.name)}</span><span class="num">${man(v)} / ${man(c.budget)}</span></div><div class="meter ${ss}"><i style="width:${Math.min(v / (c.budget || 1), 1) * 100}%;${ss === 'ok' ? 'background:var(--g-living)' : ''}"></i><b style="left:${Math.min(pace, 1) * 100}%"></b></div></div>`; }).join('')}</div>
           ${wf.inc || wf.extra ? `<div class="small muted" style="margin-bottom:4px">${wf.inc ? '기타 입금 +' + won(wf.inc) : ''}${wf.inc && wf.extra ? ' · ' : ''}${wf.extra ? '구독 등 머니통장 결제 −' + won(wf.extra) : ''}</div>` : ''}
+          ${ded ? `<div class="small muted" style="margin-bottom:4px">이체 ${won(lBase - ded)} = 생활비 ${man(lBase)} − 구내식당 ${won(ded)}</div>` : ''}
           <div class="small muted">${p.start.slice(5).replace('-', '.')} ~ ${p.end.slice(5).replace('-', '.')} · ${elapsed}/${p.days}일</div>
         </div>
       </div>
@@ -1087,7 +1090,7 @@
         <button class="btn danger" id="wipe">이 기기의 데이터 모두 지우기</button>
       </div>
       <p class="small muted" id="persistInfo" style="text-align:center"></p>
-      <p class="small muted" style="text-align:center">Moneta v36 · 이 기기 ID ${esc(L.deviceId.slice(-6))}</p>
+      <p class="small muted" style="text-align:center">Moneta v38 · 이 기기 ID ${esc(L.deviceId.slice(-6))}</p>
 `], 'spage');
     try { if (navigator.storage && navigator.storage.persisted) navigator.storage.persisted().then(ok => { const pi = $('#persistInfo'); if (pi) pi.textContent = ok ? '이 기기 저장소: 보존 모드 (브라우저가 임의로 지우지 않음)' : '이 기기 저장소: 일반 모드 — 저장 공간이 부족하면 브라우저가 지울 수 있어요. 동기화를 꼭 켜두세요.'; }); } catch (e) {}
     bindPagerG(el, 'spager', 'spage'); bindPay(el);
