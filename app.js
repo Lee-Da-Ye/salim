@@ -538,9 +538,11 @@
     const lBase = living.reduce((s, c) => s + (c.budget || 0), 0);
     const carry = livingCarry(UI.ym);
     // 급여에서 빠진 구내식당·카페는 '이체 금액'에서 미리 뺀 걸로 보여줌 (이체액 = 생활비 예산 − 구내식당 공제)
-    const ded = st.txs.filter(t => t.method === 'm_payroll' && living.some(c => c.id === t.cat)).reduce((s, t) => s + t.amount, 0);
+    const txDed = st.txs.filter(t => t.method === 'm_payroll' && living.some(c => c.id === t.cat)).reduce((s, t) => s + t.amount, 0);
+    const PI = payInfo(UI.ym);   // 설정 > 급여 공제에 보이는 구내식당 금액 (급여일 전이면 입력/기본 금액)
+    const ded = PI ? Math.max(PI.can, txDed) : txDed;
     const lBudget = lBase - ded + carry + wf.inc;
-    const lSpent = wf.spent - ded;
+    const lSpent = wf.spent - txDed;
     const left = lBudget - lSpent;
     const fair = Math.round(lBudget * pace);
     const s = stateOf(lSpent, lBudget, pace);
@@ -1090,7 +1092,7 @@
         <button class="btn danger" id="wipe">이 기기의 데이터 모두 지우기</button>
       </div>
       <p class="small muted" id="persistInfo" style="text-align:center"></p>
-      <p class="small muted" style="text-align:center">Moneta v38 · 이 기기 ID ${esc(L.deviceId.slice(-6))}</p>
+      <p class="small muted" style="text-align:center">Moneta v39 · 이 기기 ID ${esc(L.deviceId.slice(-6))}</p>
 `], 'spage');
     try { if (navigator.storage && navigator.storage.persisted) navigator.storage.persisted().then(ok => { const pi = $('#persistInfo'); if (pi) pi.textContent = ok ? '이 기기 저장소: 보존 모드 (브라우저가 임의로 지우지 않음)' : '이 기기 저장소: 일반 모드 — 저장 공간이 부족하면 브라우저가 지울 수 있어요. 동기화를 꼭 켜두세요.'; }); } catch (e) {}
     bindPagerG(el, 'spager', 'spage'); bindPay(el);
